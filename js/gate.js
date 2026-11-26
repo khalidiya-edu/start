@@ -42,17 +42,88 @@ function keysOf(t){
   k.add(t.join(' '));
   return k;
 }
-/* -> {status:'ok', pid} | {status:'ambiguous'} | {status:'miss'} ; the more of the name he wrote, the more sure the match */
-W.resolveStudent = function(code, typed){
+/* ---------- finding the student (rebuilt 25 Nov 2026 from the failed logins in the dashboard) ----------
+   Exact first. A correction (one wrong letter, or the right name in another section) is only ever OFFERED and the student confirms it.
+   The roster still holds no readable name: every guess is tested by hashing it. */
+const AL = 'ابتثجحخدذرزسشصضطظعغفقكلمنهويء', LA = 'abcdefghijklmnopqrstuvwxyz';
+/* writings that are the SAME name: a doubled alef (عبداالله), «عبد الله» / «عبدالله» */
+function spellings(U){
+  const out = [U], add = t => { if (!out.some(x => x.join(' ') === t.join(' '))) out.push(t); };
+  const one = U.map(t => t.replace(/ا{2,}/g, 'ا')); add(one);
+  const joined = []; for (let i = 0; i < one.length; i++){ if (one[i] === 'عبد' && one[i + 1]){ joined.push('عبد' + one[i + 1]); i++; } else joined.push(one[i]); } add(joined);
+  const split = []; joined.forEach(t => { if (/^عبدال./.test(t)) split.push('عبد', t.slice(3)); else split.push(t); }); add(split);
+  return out;
+}
+let IX = null, IXR = null;
+function index(){
+  const R = window.ROSTER; if (IXR === R) return IX;
+  IXR = R; IX = new Map();
+  Object.keys(R.idx || {}).forEach(code => R.idx[code].forEach(([pid, ks]) => ks.forEach(x => { let L = IX.get(x); if (!L) IX.set(x, L = []); L.push([pid, code]); })));
+  return IX;
+}
+const keySet = lists => { const s = new Set(); lists.forEach(t => keysOf(t).forEach(k => s.add(k))); return s; };
+/* every student one of these writings points to: the longest name key that matched, and the writing that produced it */
+function lookup(lists, minN, skip){
+  const ix = index(), seen = new Set(skip || []), found = new Map();
+  lists.forEach(t => keysOf(t).forEach(k => { if (seen.has(k)) return; seen.add(k); const n = k.split(' ').length; if (n < minN) return;
+    (ix.get(hh('k:' + k)) || []).forEach(([pid, code]) => { const o = found.get(pid); if (!o || n > o.n) found.set(pid, {pid, code, n, t}); }); }));
+  return [...found.values()];
+}
+const top = L => { const m = L.reduce((a, x) => Math.max(a, x.n), 0); return L.filter(x => x.n === m); };
+/* one letter wrong, missing, extra or swapped, in ONE of the names */
+function oneLetterOff(lists){
+  const out = [];
+  lists.slice(0, 2).forEach(U => U.forEach((w, i) => {
+    if (w.length < 3) return;
+    const A = /[a-z]/.test(w) ? LA : AL, v = new Set();
+    for (let p = 0; p <= w.length; p++){
+      const a = w.slice(0, p), b = w.slice(p);
+      if (b){ v.add(a + b.slice(1)); for (const c of A) v.add(a + c + b.slice(1)); if (b.length > 1) v.add(a + b[1] + b[0] + b.slice(2)); }
+      for (const c of A) v.add(a + c + b);
+    }
+    v.delete(w); v.forEach(x => { if (x.length > 1){ const t = U.slice(); t[i] = x; out.push(t); } });
+  }));
+  return out;
+}
+/* his own words, with only the corrected name replaced */
+function rewrite(typed, U, t){
+  if (t.length !== U.length) return t.join(' ');
+  const out = String(typed).trim().split(/\s+/);
+  U.forEach((u, i) => { if (u !== t[i]){ const j = out.findIndex(w => tokens(w).join('') === u); if (j >= 0) out[j] = t[i]; } });
+  return out.join(' ');
+}
+/* -> {status:'ok', pid} | {status:'suggest', why:'spelling'|'section'|'both', pid, code, typed, alt} | {status:'ambiguous'|'miss'|'short'} */
+W.findStudent = function(code, typed){
   const U = tokens(typed); if (U.length < 3) return {status: 'short'};
-  const cand = new Map(); keysOf(U).forEach(k => cand.set(hh('k:' + k), k.split(' ').length));
-  let best = 0, hits = [];
-  ((window.ROSTER.idx || {})[code] || []).forEach(([pid, ks]) => {
-    const m = ks.reduce((a, x) => Math.max(a, cand.get(x) || 0), 0);
-    if (m > best){ best = m; hits = [pid]; } else if (m === best && m > 0) hits.push(pid);
-  });
-  if (!hits.length) return {status: 'miss'};
-  return hits.length === 1 ? {status: 'ok', pid: hits[0]} : {status: 'ambiguous'};
+  const S = spellings(U), exact = lookup(S, 2);
+  let mine = top(exact.filter(x => x.code === code));
+  if (mine.length > 1){ const own = top(lookup([U], 2).filter(x => x.code === code)); if (own.length === 1 && mine.some(x => x.pid === own[0].pid)) mine = own; }      /* a tie made only by another spelling goes to the name as HE wrote it */
+  const ok = x => ({status: 'ok', pid: x.pid, code: x.code}), here = mine.length === 1 ? mine[0] : null, strong = mine.some(x => x.n >= 3);
+  if (here && here.n >= 3) return ok(here);
+  const offer = (x, why) => ({status: 'suggest', why, pid: x.pid, code: x.code, typed: why === 'section' ? typed : rewrite(typed, U, x.t), alt: here ? ok(here) : null});
+  const far = top(exact.filter(x => x.code !== code && x.n >= 3));
+  if (!strong && far.length === 1) return offer(far[0], 'section');
+  const fixed = lookup(oneLetterOff(S), 3, keySet(S)), near = top(fixed.filter(x => x.code === code));
+  if (near.length === 1) return here && here.pid === near[0].pid ? ok(here) : offer(near[0], 'spelling');
+  if (here) return ok(here);
+  const wide = top(fixed.filter(x => x.code !== code));
+  if (!mine.length && !far.length && wide.length === 1) return offer(wide[0], 'both');
+  return {status: mine.length > 1 ? 'ambiguous' : 'miss'};
+};
+/* the answer without any correction */
+W.resolveStudent = function(code, typed){
+  const r = W.findStudent(code, typed), x = r.status === 'suggest' ? r.alt || {status: 'miss'} : r;
+  return x.status === 'ok' ? {status: 'ok', pid: x.pid} : {status: x.status};
+};
+/* does this look like a student's own name, anywhere in the school? Used only to stop a student entering as teacher / visitor by mistake.
+   Two names are enough here (most students who ended up as «visitor» had typed two). The QR page ships no name hashes: always false there. */
+const hasIdx = () => !!(window.ROSTER && window.ROSTER.idx && Object.keys(window.ROSTER.idx).length);
+W.looksStudent = function(typed){
+  if (!hasIdx()) return false;
+  const U = tokens(typed), n = U.length; if (n < 2) return false;
+  const S = spellings(U);
+  if (lookup(S, n === 2 ? 2 : 3).length) return true;
+  return n >= 3 && lookup(oneLetterOff(S), 3, keySet(S)).length > 0;
 };
 W.sha256 = sha256; W.normName = normName;
 
@@ -61,15 +132,34 @@ const GN = {9: 'التاسع', 10: 'العاشر', 11: 'الحادي عشر', 12
 const secLabel = c => (c.track === 'advanced' ? 'المتقدم ' : 'العام ') + c.code.replace(/^\d+[AG]/, '');
 W.me = () => W.store.get('me', null);
 W.needGate = () => !!window.ROSTER && !W.me() && !W.store.get('gateSkip', false);
-W.logout = () => { W.store.set('me', null); W.store.set('gateSkip', false); W.store.set('aud', null); };
-const enter = (me, cls, how) => { W.store.set('me', me); W.store.set('aud', cls.grade + '-' + cls.track); try { W.relay && W.relay.acc('login', {how: how || (me.pid ? 'ok' : 'guest')}); W.relay && W.relay.flush(); } catch (e) {} document.getElementById('gate')?.remove(); location.hash = '#/'; W.route(); W.updateChip && W.updateChip(); W.announce && W.announce(); };
+W.logout = () => { W.store.set('me', null); W.store.set('role', null); W.store.set('gateSkip', false); W.store.set('aud', null); };
+/* every class has its own site. A student who signs in on another class's site is carried to his own by the QR page (it holds the links). */
+const siteNow = () => (location.pathname.match(/^\/(g\d+-(?:general|advanced))\//) || [])[1] || '';
+const siteOf = c => 'g' + c.grade + '-' + c.track;
+function handoff(name, cls, how){
+  if (!siteNow() || siteNow() === siteOf(cls)) return false;
+  try { localStorage.setItem('rev1.launch', JSON.stringify({name, code: cls.code, how: how || null, t: Date.now()})); } catch (e) { return false; }
+  location.href = '/start/?go'; return true;
+}
+const CARRY = ['prog', 'wrong', 'fav', 'xp', 'streak'];      /* practice done as «visitor» follows the student when he registers from that visit */
+const enter = (me, cls, how) => {
+  if (me.pid && handoff(me.full, cls, how)) return;
+  let carry = [];
+  try { if (me.pid && sessionStorage.getItem('rev1.claim')){ carry = CARRY.map(k => [k, W.store.get(k, null)]); sessionStorage.removeItem('rev1.claim'); } } catch (e) {}
+  W.store.set('role', null); W.store.set('me', me); W.store.set('aud', cls.grade + '-' + cls.track);
+  carry.forEach(([k, v]) => { if (v !== null && W.store.get(k, null) === null) W.store.set(k, v); });
+  try { W.relay && W.relay.acc('login', {how: how || (me.pid ? 'ok' : 'guest')}); W.relay && W.relay.flush(); } catch (e) {} document.getElementById('gate')?.remove(); location.hash = '#/'; W.route(); W.updateChip && W.updateChip(); W.announce && W.announce();
+};
 /* teachers and visitors (14 Nov 2026, his word: teachers kept failing to log in because they went through the student steps) */
-const enterAs = (role, nm) => { try { W.relay && W.relay.acc('login', {how: role, nm: nm || ''}); W.relay && W.relay.flush(); } catch (e) {} W.store.set('gateSkip', true); W.store.set('role', role); document.getElementById('gate')?.remove(); location.hash = '#/'; W.route(); W.updateChip && W.updateChip(); W.announce && W.announce(); };
-/* is the typed name a student's anywhere in the school? (any section: a clear match or several) */
-W.isStudentName = function(typed){      /* a real match: at least three parts of the name agree with a student's record (two common names, e.g. «يوسف محمد», are not enough) */
-  const R = window.ROSTER; if (!R || !R.classes || !R.idx || !Object.keys(R.idx).length) return true; const U = tokens(typed); if (U.length < 3) return false;
-  const cand = new Map(); keysOf(U).forEach(k => { const n = k.split(' ').length; if (n >= 3) cand.set(hh('k:' + k), n); });
-  return R.classes.some(c => (R.idx[c.code] || []).some(([pid, ks]) => ks.some(x => cand.has(x))));
+const enterAs = (role, nm) => { try { W.relay && W.relay.acc('login', {how: role, nm: nm || ''}); W.relay && W.relay.flush(); } catch (e) {} W.store.set('gateSkip', true); W.store.set('role', role); W.store.set('roleName', nm || ''); document.getElementById('gate')?.remove(); location.hash = '#/'; W.route(); W.updateChip && W.updateChip(); W.announce && W.announce(); };
+/* a name typed a moment ago on the QR page belongs to the person holding the device NOW: a session left on it (a brother, or «visitor») must not swallow it */
+try { if (window.LAUNCH) throw 0; const L = JSON.parse(localStorage.getItem('rev1.launch') || 'null'), c = L && (window.ROSTER.classes || []).find(x => x.code === L.code);
+  if (c && (L.name || L.role) && Date.now() - L.t < 20 * 60 * 1000 && siteNow() === siteOf(c) && (W.me() || W.store.get('gateSkip', false))){ W.store.set('me', null); W.store.set('role', null); W.store.set('gateSkip', false); } } catch (e) {}
+/* from «visitor» / «guest» to a signed-in student */
+W.register = function(name){
+  try { sessionStorage.setItem('rev1.claim', '1'); } catch (e) {}
+  W._pre = name || ''; document.querySelector('.modal')?.remove(); document.getElementById('ann')?.remove();
+  W.store.set('me', null); W.store.set('role', null); W.store.set('gateSkip', false); location.hash = '#/'; W.route(); W.updateChip && W.updateChip();
 };
 
 
@@ -89,14 +179,16 @@ W.gate = function(){
   if (document.getElementById('gate')) return;
   const R = window.ROSTER; let step = 1, grade = null, cls = null, roleSel = null;
   /* the one-QR launcher (khalidiya-edu.github.io/start) already asked for name, grade and section and left them in localStorage ('rev1.launch', same origin):
-     enter straight away when the name is recognised; otherwise show this screen with the name filled in */
-  let pre = null;
-  try { if (window.LAUNCH) throw 0; const L = JSON.parse(localStorage.getItem('rev1.launch') || 'null'); localStorage.removeItem('rev1.launch');
-    if (L && (L.name || L.role) && L.code && Date.now() - L.t < 20 * 60 * 1000){ const c = R.classes.find(x => x.code === L.code);
-      if (c && (L.role === 'teacher' || L.role === 'visitor')){ W.store.set('aud', c.grade + '-' + c.track); enterAs(L.role, String(L.name || '').trim()); return; }
-      if (c){ const nm = String(L.name).trim().replace(/\s+/g, ' '), r = W.resolveStudent(c.code, nm);
-        if (r.status === 'ok'){ enter({pid: r.pid, cls: c.code, name: nm.split(' ')[0], full: nm, at: Date.now()}, c, 'launcher'); return; }
-        pre = nm; } } } catch (e) {}
+     enter straight away when the name is recognised. A name that is not accepted at once is NOT thrown back to an empty first step (25 Nov 2026):
+     the screen opens where the problem is, says it, and records it. */
+  let pre = null, preCls = null, preRole = null;
+  try { const L = JSON.parse(localStorage.getItem('rev1.launch') || 'null'); localStorage.removeItem('rev1.launch');
+    if (L && (L.name || L.role) && L.code && Date.now() - L.t < 20 * 60 * 1000){ const c = R.classes.find(x => x.code === L.code), nm = String(L.name || '').trim().replace(/\s+/g, ' ');
+      if (c && (L.role === 'teacher' || L.role === 'visitor')){ W.store.set('aud', c.grade + '-' + c.track); if (!W.looksStudent(nm)){ enterAs(L.role, nm); return; } pre = nm; preCls = c; preRole = L.role; }
+      else if (c){ const r = W.findStudent(c.code, nm);
+        if (r.status === 'ok'){ enter({pid: r.pid, cls: c.code, name: nm.split(' ')[0], full: nm, at: Date.now()}, c, L.how || 'launcher'); return; }
+        pre = nm; preCls = c; } } } catch (e) {}
+  if (!pre && W._pre) pre = W._pre; W._pre = '';
   const el = document.createElement('div'); el.id = 'gate'; el.className = 'gate'; el.setAttribute('role', 'dialog'); el.setAttribute('aria-modal', 'true'); el.setAttribute('aria-label', 'تسجيل الدخول إلى المنصة');
   const STEPS = ['الاسم', 'الصف', 'الشعبة'];
   el.innerHTML = `<div class="gate-bg" aria-hidden="true"><i class="gb-orb o1"></i><i class="gb-orb o2"></i><i class="gb-orb o3"></i><i class="gb-orb o4"></i><div class="gb-geo"><i></i></div><div class="gb-dust" id="g-dust"></div><i class="gb-grain"></i></div>
@@ -126,6 +218,7 @@ W.gate = function(){
           <div class="gate-secs" id="g-secs"></div>
           <p class="gate-msg" id="g-msg" role="alert" hidden></p>
         </div>
+        <div class="gate-sg" id="g-sg" role="alert" hidden></div>
       </div>
       <div class="gw-actions"><button type="button" class="gate-back" id="g-back" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>رجوع</button>
         <button type="button" class="gate-go" id="g-go" disabled><span id="g-golab">التالي</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg></button></div>
@@ -133,6 +226,7 @@ W.gate = function(){
     </section>
     <img class="gate-slogan" src="assets/brand/sloganLight.png" alt="بالميثاق نبلغ الآفاق">
   </div>`;
+  if (pre) el.dataset.resume = '1';      // opened to finish a sign-in already begun: no language step in the way (js/tk.js)
   document.body.appendChild(el);
   /* iOS: when the keyboard opens the browser scrolls the page and the fixed gate slides out of its frame; pin it to the visible area instead */
   (function(){ const vv = window.visualViewport;
@@ -142,7 +236,16 @@ W.gate = function(){
     fit(); })();
   { const d = el.querySelector('#g-dust'); for (let k = 0; k < 22; k++){ const i = document.createElement('i'), r = Math.random; i.style.cssText = `left:${(r() * 100).toFixed(1)}%;top:${(45 + r() * 55).toFixed(1)}%;--s:${(2 + r() * 3).toFixed(1)}px;--o:${(.45 + r() * .45).toFixed(2)};--t:${(10 + r() * 9).toFixed(1)}s;--d:-${(r() * 14).toFixed(1)}s;--dx:${((r() - .5) * 90).toFixed(0)}px`; d.appendChild(i); } }
   const $ = s => el.querySelector(s), say = (id, t) => { const m = $(id); m.textContent = t || ''; m.hidden = !t; setTimeout(fit, 0); };
-  const msg = t => { say('#g-msg', t); $('#g-cont')?.remove(); $('#g-cont2')?.remove(); };
+  /* a question to the student («is this you?»): lines of text, then the answers; the first answer is the main one */
+  let sgActs = {};
+  const sgHide = () => { $('#g-sg').hidden = true; $('#g-sg').innerHTML = ''; el.classList.remove('gate-asking'); sgActs = {}; };
+  const sgShow = (lines, acts) => {
+    const box = $('#g-sg'); sgActs = {};
+    box.innerHTML = lines.map(([cls, text, raw]) => `<p class="${cls}"${raw ? ' data-noi18n' : ''}>${E(text)}</p>`).join('') + '<div class="sg-btns">' + acts.map(([k, label, fn], i) => { sgActs[k] = fn; return `<button type="button" class="${i ? 'sg-alt' : 'sg-main'}" data-sg="${k}">${label}</button>`; }).join('') + '</div>';
+    box.hidden = false; el.classList.add('gate-asking'); setTimeout(() => { fit(); box.querySelector('button')?.focus({preventScroll: true}); box.scrollIntoView({block: 'nearest'}); }, 30);
+  };
+  el.addEventListener('click', e => { const b = e.target.closest('[data-sg]'); if (!b) return; const fn = sgActs[b.dataset.sg]; sgHide(); fn && fn(); });
+  const msg = t => { say('#g-msg', t); sgHide(); el.classList.remove('gate-failed'); $('#g-fix')?.remove(); $('#g-cont')?.remove(); $('#g-cont2')?.remove(); };
   const typed = () => $('#g-name').value.trim().replace(/\s+/g, ' '), first = () => typed().split(' ')[0];
   const ntok = () => tokens(typed()).length;
   const valid = () => step === 1 ? (roleSel || ntok() >= 3) : step === 2 ? !!grade : !!cls;
@@ -158,37 +261,64 @@ W.gate = function(){
   let roleT = 0;
   const rolePanel = () => { clearTimeout(roleT); roleT = setTimeout(() => {
     const n = ntok(), box = $('#g-role'); let t = '', sub = '';
-    if (n === 2){ t = 'هل أنت معلّم أو زائر؟ ادخل مباشرة:'; sub = 'إن كنت طالبًا فأكمل اسمك الثلاثي ثم اضغط «التالي».'; }
-    else if (n >= 3 && !W.isStudentName(typed())){ t = 'هذا الاسم ليس في سجلّ الطلاب. إن كنت معلّمًا أو زائرًا فادخل من هنا:'; sub = 'إن كنت طالبًا فتأكّد من كتابة اسمك كما في سجلّ المدرسة.'; }
+    /* two names that look like a student's get NO visitor button (that is how dozens of students were lost): only the hint to finish the name.
+       The QR page has no name hashes, so with two names it never opens the big buttons; «أنا معلّم أو زائر» under the card is always there. */
+    if (n >= 2 && hasIdx() && !W.looksStudent(typed())){
+      t = n === 2 ? 'هل أنت معلّم أو زائر؟ ادخل مباشرة:' : 'هذا الاسم ليس في سجلّ الطلاب. إن كنت معلّمًا أو زائرًا فادخل من هنا:';
+      sub = n === 2 ? 'إن كنت طالبًا فأكمل اسمك الثلاثي ثم اضغط «التالي».' : 'إن كنت طالبًا فتأكّد من كتابة اسمك كما في سجلّ المدرسة.'; }
     $('#g-role-t').textContent = t; $('#g-role-s').textContent = sub; box.hidden = !t; $('#g-guest').hidden = !!t; setTimeout(fit, 0);
   }, 220); };
+  const goRole = role => {
+    if (window.LAUNCH){ roleSel = role; $('#g-role').hidden = true; step = 2; msg(''); return paint(); }      /* QR launcher: a class site is still needed, so grade and section come next */
+    enterAs(role, typed()); };
+  /* the name belongs to a student: say what «teacher / visitor» costs him before letting him through */
+  const askRole = role => { clearTimeout(roleT); $('#g-role').hidden = true; sgShow([['sg-t', 'هذا الاسم يشبه اسم طالب في سجلّ المدرسة.'], ['sg-s', 'إن دخلت معلّمًا أو زائرًا فلن يُحفظ تقدّمك باسمك ولن يراه معلمك.']], [
+    ['student', 'أنا طالب — أسجّل باسمي', () => { step = 1; roleSel = null; msg(''); paint(); $('#g-guest').hidden = false; }],
+    ['notstudent', role === 'teacher' ? 'لست طالبًا — ادخل كمعلّم' : 'لست طالبًا — ادخل كزائر', () => { W.store.set('askStu', true); goRole(role); }]]); };
   el.addEventListener('click', e => { const b = e.target.closest('[data-role]'); if (!b) return;
-    if (window.LAUNCH){ roleSel = b.dataset.role; $('#g-role').hidden = true; step = 2; msg(''); return paint(); }      /* QR launcher: a class site is still needed, so grade and section come next */
-    enterAs(b.dataset.role, typed()); });
-  const nameHint = () => { const n = ntok(); $('#g-nh').textContent = n === 0 ? '' : n < 3 ? 'اكتب اسمك كاملًا: ' + (3 - n) + ' من الأسماء على الأقل بعد.' : '✓ جاهز'; };
+    if (W.looksStudent(typed())) return askRole(b.dataset.role);
+    goRole(b.dataset.role); });
+  const nameHint = () => { const n = ntok(); $('#g-nh').textContent = n === 0 ? '' : n === 1 ? 'اكتب اسمك الثلاثي: اسمك ثم اسم أبيك ثم جدّك أو العائلة.' : n === 2 ? 'بقي اسم واحد على الأقل، ثم يعمل زر «التالي».' : '✓ جاهز'; };
+  const me3 = (pid, c, full) => ({pid, cls: c.code, name: full.split(' ')[0], full, at: Date.now()});
+  /* the sign-in really failed: record it, say why in plain words, and keep «fix my name» as the first way out */
+  const failed = why => {
+    try { W.relay && W.relay.acc('loginfail', {nm: typed(), cls: cls.code, why}); W.relay && W.relay.flush(); } catch (e) {}
+    msg(why === 'ambiguous' ? 'في شعبتك أكثر من طالب بهذا الاسم. تأكّد من اسم أبيك، واكتب اسمك الكامل كما في السجلّ.' : 'لم نجد هذا الاسم في سجلّ الطلاب. تأكّد من كتابة اسمك كما في سجلّ المدرسة.');
+    el.classList.add('gate-failed');      /* pressing «enter» again would only repeat the failure: the ways forward are the buttons under the message */
+    const f = document.createElement('button'); f.type = 'button'; f.id = 'g-fix'; f.className = 'sg-main'; f.textContent = 'أصحّح اسمي';
+    f.onclick = () => { step = 1; msg(''); paint(); const i = $('#g-name'); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }; $('#g-msg').after(f);
+    const b = document.createElement('button'); b.type = 'button'; b.id = 'g-cont'; b.className = 'gate-link'; b.textContent = 'تابع كضيف بهذا الاسم (لن يظهر تقدّمك لمعلمك)';
+    b.onclick = () => enter({pid: null, cls: cls.code, name: first(), guest: typed(), at: Date.now()}, cls); f.after(b);
+    const rb = document.createElement('div'); rb.id = 'g-cont2'; rb.className = 'gr-btns gr-after'; rb.innerHTML = '<button type="button" class="gr-b gr-teacher" data-role="teacher">أنا معلّم</button><button type="button" class="gr-b gr-visitor" data-role="visitor">أنا زائر</button>'; b.after(rb); setTimeout(fit, 0);
+  };
   const go = () => {
     if (!valid()) return;
     if (step < 3){ if (step === 1) try { W.relay && W.relay.acc('gate', {nm: typed()}); } catch (e) {} step++; msg(''); return paint(); }
     if (step === 3){
       if (window.LAUNCH) return window.LAUNCH(cls, typed(), roleSel);
-      const r = W.resolveStudent(cls.code, typed());
-      if (r.status === 'ok') return enter({pid: r.pid, cls: cls.code, name: first(), full: typed(), at: Date.now()}, cls);
-      if (r.status !== 'ok') try { W.relay && W.relay.acc('loginfail', {nm: typed(), cls: cls.code, why: r.status}); W.relay && W.relay.flush(); } catch (e) {}
-      if (r.status === 'ambiguous') return msg('في شعبتك أكثر من طالب بهذا الاسم. ارجع واكتب اسمك الكامل كما في السجلّ (مع اسم العائلة).');
-      msg('لم نجد هذا الاسم في شعبة ' + secLabel(cls) + '. ارجع وتأكّد من كتابة اسمك الكامل ومن شعبتك، فقد يكون في اسمك خطأ إملائي.');
-      const b = document.createElement('button'); b.type = 'button'; b.id = 'g-cont'; b.className = 'gate-link'; b.textContent = 'تابع كضيف بهذا الاسم (لن يظهر تقدّمك لمعلمك)';
-      b.onclick = () => enter({pid: null, cls: cls.code, name: first(), guest: typed(), at: Date.now()}, cls); $('#g-msg').after(b);
-      const rb = document.createElement('div'); rb.id = 'g-cont2'; rb.className = 'gr-btns gr-after'; rb.innerHTML = '<button type="button" class="gr-b gr-teacher" data-role="teacher">أنا معلّم</button><button type="button" class="gr-b gr-visitor" data-role="visitor">أنا زائر</button>'; b.after(rb); setTimeout(fit, 0); return;
+      const r = W.findStudent(cls.code, typed());
+      if (r.status === 'ok') return enter(me3(r.pid, cls, typed()), cls);
+      if (r.status !== 'suggest') return failed(r.status);
+      msg('');
+      const c = R.classes.find(x => x.code === r.code), lines = [['sg-t', r.why === 'section' ? 'وجدنا اسمك في شعبة أخرى. هل هذه شعبتك؟' : 'هل تقصد هذا الاسم؟']];
+      if (r.why !== 'section') lines.push(['sg-n', r.typed, true]);
+      if (r.why !== 'spelling') lines.push(['sg-c', 'الصف ' + GN[c.grade] + ' — ' + secLabel(c)]);
+      return sgShow(lines, [['yes', 'نعم، هذا أنا — ادخل', () => enter(me3(r.pid, c, r.typed), c, r.why)],
+        ['no', 'لا، ليس أنا', () => r.alt ? enter(me3(r.alt.pid, cls, typed()), cls) : failed('miss')]]);
     }
   };
-  if (pre){ $('#g-name').value = pre; setTimeout(() => { nameHint(); rolePanel(); }, 0); }
-  $('#g-name').addEventListener('input', () => { nameHint(); rolePanel(); $('#g-go').disabled = !valid(); });
+  if (pre){ $('#g-name').value = pre; setTimeout(() => {
+    nameHint();
+    if (preRole){ clearTimeout(roleT); $('#g-guest').hidden = true; return askRole(preRole); }
+    if (preCls){ grade = preCls.grade; el.querySelector(`.gate-g[data-g="${grade}"]`)?.setAttribute('aria-pressed', 'true'); secs(); cls = preCls; el.querySelector(`.gate-s[data-c="${cls.code}"]`)?.setAttribute('aria-pressed', 'true'); step = 3; paint(); return go(); }
+    rolePanel(); }, 0); }
+  $('#g-name').addEventListener('input', () => { sgHide(); nameHint(); rolePanel(); $('#g-go').disabled = !valid(); });
   $('#g-name').addEventListener('keydown', e => { if (e.key === 'Enter') go(); });
+  const secs = () => { $('#g-secs').innerHTML = R.classes.filter(c => c.grade === grade).map(c => `<button type="button" class="gate-s ${c.track}" data-c="${c.code}" aria-pressed="false">${secLabel(c)}</button>`).join(''); };
   $('#g-grades').addEventListener('click', e => {
     const b = e.target.closest('[data-g]'); if (!b) return; grade = +b.dataset.g; cls = null;
     el.querySelectorAll('.gate-g').forEach(x => x.setAttribute('aria-pressed', x === b));
-    $('#g-secs').innerHTML = R.classes.filter(c => c.grade === grade).map(c => `<button type="button" class="gate-s ${c.track}" data-c="${c.code}" aria-pressed="false">${secLabel(c)}</button>`).join('');
-    $('#g-go').disabled = false; setTimeout(go, 260);
+    secs(); $('#g-go').disabled = false; setTimeout(go, 260);
   });
   $('#g-secs').addEventListener('click', e => {
     const b = e.target.closest('[data-c]'); if (!b) return; cls = R.classes.find(c => c.code === b.dataset.c); msg('');
@@ -202,22 +332,78 @@ W.gate = function(){
   addEventListener('resize', fit); paint(); setTimeout(fit, 30); setTimeout(fit, 400); if (document.fonts && document.fonts.ready) document.fonts.ready.then(fit);
 };
 /* a returning student is not asked again: his name stays on the device, and a short welcome says so */
-/* a one-time notice after entering (14 Nov 2026, his word): every subject now has a «مراجعة الهيكل» section. Shown once on each device. */
-const ANN = 'ann.eot1';
+/* the pop-up after entering (25 Nov 2026, his word; replaces the 14 Nov «مراجعة الهيكل» notice): encouragement + what to do for the NEXT exam that is
+   not over yet, and the exam simulator named plainly. Shown once per exam on each device (key = subject + date), to students only. */
+const MONTHS = ['يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو', 'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'];
+const MONTHS_EN = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+const DAYS_EN = {'الأحد': 'Sunday', 'الاثنين': 'Monday', 'الثلاثاء': 'Tuesday', 'الأربعاء': 'Wednesday', 'الخميس': 'Thursday', 'الجمعة': 'Friday', 'السبت': 'Saturday'};
+const simCount = (sel, sub) => { try { return W.examPool ? W.examPool(sel, sub).reduce((n, x) => n + x.items.length, 0) : 0; } catch (e) { return 0; } };
 W.announce = function(){
-  if (W.store.get(ANN, false) || document.getElementById('ann')) return;
+  const sel = W.sel(), x = W.nextExam && sel && W.nextExam(sel), me = W.me && W.me();
+  if (!x || !x.id || !me || W.store.get('role', null) || document.getElementById('ann')) return;
+  if (Math.round(x.days) > 1) return;      /* his rule (25 Nov 2026): each subject's message appears the day before its exam (and on its morning) */
+  if (x.now) return;                       /* while the class is sitting it: no «start revising» message */
+  const KEY = 'ann.nx.' + x.id + '.' + x.d; if (W.store.get(KEY, false)) return;
+  const en = document.documentElement.dir === 'ltr', sub = x.id, nSim = simCount(sel, sub), eot = W.scopeCount ? W.scopeCount(sel, sub, 'eot') : 0;
+  const dt = new Date(+x.d.slice(0, 4), +x.d.slice(5, 7) - 1, +x.d.slice(8, 10)), n = Math.round(x.days);
+  const whenAr = n === 0 ? 'اليوم' : n === 1 ? 'غدًا' : n === 2 ? 'بعد يومين' : `بعد ${n} ${n <= 10 ? 'أيام' : 'يومًا'}`;
+  const whenEn = n === 0 ? 'today' : n === 1 ? 'tomorrow' : `in ${n} days`;
+  const elec = (x.s || []).some(s => s.k === 'e'), paper = (x.s || []).some(s => s.k === 'p'), am = n === 0;      /* am = the morning of the exam, before it starts */
+  const models = W.examModels ? W.examModels(sel, sub) : [];
+  const PEN = {'الجزء الكتابي': 'Writing', 'القراءة': 'Reading'};
+  const sess = (x.s || []).map(s => { const kind = s.k === 'p' ? (en ? 'paper' : 'ورقي') : (en ? 'electronic' : 'إلكتروني'), nm = s.part ? (en ? PEN[s.part] || s.part : s.part) : '';
+    return `<span>${nm ? `${nm} (${kind})` : kind} <bdi dir="ltr">${E(s.t.replace(/ [صم]$/, ''))}</bdi></span>`; }).join('');
+  const T = en ? {
+    tag: am ? 'Your exam today' : 'Your next exam', h: `${E(x.en)} — ${whenEn}`, d: `${DAYS_EN[x.day] || ''} ${dt.getDate()} ${MONTHS_EN[dt.getMonth()]}${x.startEn ? ` · starts at ${x.startEn}` : ''}`,
+    cheer: am ? `Good luck in your ${E(x.en)} exam. Revise calmly and trust what you have learnt.` : 'You are closer to success than you think. A focused revision today and an early night make the difference.',
+    rev: am ? (eot ? `A quick look at the <b>“EoT 1 Revision”</b> section in the ${E(x.en)} book.` : `A quick look at the stations of the ${E(x.en)} book.`)
+      : (eot ? `Revise the <b>“EoT 1 Revision”</b> section in the ${E(x.en)} book first.` : `Revise the stations of the ${E(x.en)} book.`),
+    sim: nSim ? (am ? `If you have time, try a few questions in the <b>exam simulator</b>.` : `Then open the <b>exam simulator</b>: questions on the exam structure, on a screen like Swift Assess, so you live the real exam before it comes.`) : '',
+    mod: !am && models.length ? `For extra training, sit the <b>${models.length > 2 ? models.length + ' full practice tests' : models.length === 2 ? 'two full practice tests' : 'full practice test'}</b>, built on the Ministry's test specifications.` : '',
+    pc: elec ? `Bring your own laptop, fully charged${paper ? ', and your pens for the paper part' : ''}.` : (paper ? 'Bring your pens.' : ''), go: 'Open the exam simulator', rv: am ? 'Quick revision' : 'Start revising', later: 'Later'
+  } : {
+    tag: am ? 'اختبارك اليوم' : 'اختبارك القادم', h: `${E(x.ar)} — ${whenAr}`, d: `${E(x.day)} ${dt.getDate()} ${MONTHS[dt.getMonth()]}${x.startAr ? ` · يبدأ ${x.startAr}` : ''}`,
+    cheer: am ? `بالتوفيق في اختبار ${E(x.ar)}. راجع بهدوء، وثق بما تعلّمته.` : 'أنت أقرب إلى النجاح مما تظن. مراجعة مركّزة اليوم ونوم مبكر يصنعان الفرق.',
+    rev: am ? (eot ? `ألقِ نظرة سريعة على قسم <b>«مراجعة الهيكل»</b> في كتاب ${E(x.ar)}.` : `ألقِ نظرة سريعة على محطات كتاب ${E(x.ar)}.`)
+      : (eot ? `راجع أولًا قسم <b>«مراجعة الهيكل»</b> في كتاب ${E(x.ar)}.` : `راجع محطات كتاب ${E(x.ar)}.`),
+    sim: nSim ? (am ? `وإن اتسع الوقت فجرّب أسئلة من <b>محاكي الاختبار</b>.` : `ثم ادخل <b>محاكي الاختبار</b>: أسئلة على هيكل الاختبار، بشاشة تشبه Swift Assess، لتعيش جوّ الاختبار قبل موعده.`) : '',
+    mod: !am && models.length ? `وللتدريب الإضافي: <b>${models.length > 2 ? models.length + ' اختبارات تدريبية كاملة</b> مبنيّة' : models.length === 2 ? 'اختباران تدريبيان كاملان</b> مبنيّان' : 'اختبار تدريبي كامل</b> مبنيّ'} على مواصفات الوزارة.` : '',
+    pc: elec ? `أحضر حاسوبك المحمول الخاص بك مشحونًا${paper ? '، وأقلامك للجزء الورقي' : ''}.` : (paper ? 'أحضر أقلامك.' : ''), go: 'افتح محاكي الاختبار', rv: am ? 'مراجعة سريعة' : 'ابدأ المراجعة', later: 'لاحقًا'
+  };
   const d = document.createElement('div'); d.id = 'ann'; d.className = 'ann'; d.setAttribute('role', 'dialog'); d.setAttribute('aria-modal', 'true'); d.setAttribute('aria-labelledby', 'ann-h');
-  d.innerHTML = `<div class="ann-card"><span class="ann-tag">جديد في المنصّة</span>
-    <i class="ann-ic" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="4.5"/><circle cx="12" cy="12" r="1.2"/></svg></i>
-    <h2 id="ann-h">أُضيف قسم «مراجعة الهيكل» لكل مادة</h2>
-    <p>${document.documentElement.dir === 'ltr' ? 'Open the book of any subject: at its top you will find the <b>“Structure review”</b> tab, to revise by the exam structure, and beside it <b>“General review”</b> for all the lessons.' : 'افتح كتاب أي مادة، وستجد في أعلاه تبويب <b>«مراجعة الهيكل»</b> للمراجعة وفق هيكل الاختبار، وبجانبه <b>«مراجعة عامة»</b> لكل الدروس.'}</p>
-    <button type="button" class="ann-ok">حسنًا، فهمت</button></div>`;
-  const close = () => { W.store.set(ANN, true); d.remove(); document.removeEventListener('keydown', esc); };
+  d.innerHTML = `<div class="ann-card"><span class="ann-tag">${T.tag}</span>
+    <i class="ann-ic" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="15" rx="2.5"/><path d="M4 10h16M9 3v4M15 3v4"/></svg></i>
+    <h2 id="ann-h">${T.h}</h2><p class="ann-d">${T.d}</p>${sess ? `<div class="ann-ss">${sess}</div>` : ''}
+    <p>${T.cheer}</p>
+    <ol class="ann-list"><li>${T.rev}</li>${T.sim ? `<li>${T.sim}</li>` : ''}${T.mod ? `<li>${T.mod}</li>` : ''}${T.pc ? `<li>${T.pc}</li>` : ''}</ol>
+    <div class="ann-row">${nSim ? `<button type="button" class="ann-ok" data-go="sim">${T.go}</button>` : ''}<button type="button" class="${nSim ? 'ann-alt' : 'ann-ok'}" data-go="rev">${T.rv}</button></div>
+    <button type="button" class="ann-later" data-go="later">${T.later}</button></div>`;
+  const close = () => { W.store.set(KEY, true); d.remove(); document.removeEventListener('keydown', esc); };
   const esc = e => { if (e.key === 'Escape') close(); };
-  d.addEventListener('click', e => { if (e.target === d || e.target.closest('.ann-ok')) close(); }); document.addEventListener('keydown', esc);
-  setTimeout(() => { if (document.getElementById('gate')) return; document.body.appendChild(d); d.querySelector('.ann-ok').focus(); }, 650);
+  d.addEventListener('click', e => {
+    const b = e.target.closest('[data-go]'); if (e.target !== d && !b) return; close(); const g = b && b.dataset.go;
+    if (g === 'rev' || g === 'sim') location.hash = `#/s/${sub}/${eot ? 'eot' : 'general'}`;
+    if (g === 'sim') setTimeout(() => { W.openSwift && W.openSwift(sub); }, 450);
+  });
+  document.addEventListener('keydown', esc);
+  setTimeout(() => { if (document.getElementById('gate')) return; document.body.appendChild(d); d.querySelector('.ann-ok').focus({preventScroll: true}); }, 650);
+};
+/* students who went in as «visitor» or «guest» (the dashboard showed dozens): asked once on that device to sign in with their name */
+W.offerStudent = function(){
+  const me = W.me && W.me(), role = W.store.get('role', null);
+  if ((me && me.pid) || (!me && !role) || W.store.get('askStu', false) || document.getElementById('ann-stu')) return false;
+  let nm = (me && me.guest) || W.store.get('roleName', '');
+  if (!nm) try { nm = localStorage.getItem('rev1.gname') || ''; } catch (e) {}
+  if (!nm || !W.looksStudent(nm)) return false;
+  const d = document.createElement('div'); d.id = 'ann-stu'; d.className = 'ann'; d.setAttribute('role', 'dialog'); d.setAttribute('aria-modal', 'true'); d.setAttribute('aria-labelledby', 'ann-stu-h');
+  d.innerHTML = `<div class="ann-card"><h2 id="ann-stu-h">هل أنت طالب؟</h2><p>دخلت من غير تسجيل، فلا يُحفظ تقدّمك باسمك ولا يراه معلمك.</p><p>سجّل باسمك الثلاثي مرة واحدة، وما تدرّبت عليه هنا يبقى معك.</p>
+    <div class="ann-row"><button type="button" class="ann-ok" data-go="reg">نعم، أسجّل باسمي</button></div><button type="button" class="ann-later" data-go="no">لست طالبًا</button></div>`;
+  d.addEventListener('click', e => { const b = e.target.closest('[data-go]'); if (!b) return; W.store.set('askStu', true); d.remove(); if (b.dataset.go === 'reg') W.register(nm); });
+  setTimeout(() => { if (document.getElementById('gate') || (W.me() && W.me().pid)) return; document.body.appendChild(d); d.querySelector('.ann-ok').focus({preventScroll: true}); }, 650);
+  return true;
 };
 W.welcomeBack = function(){
+  if (W.offerStudent()) return;
   if (!(W.needGate && W.needGate())) W.announce();
   const me = W.me && W.me(); if (!me || sessionStorage.getItem('rev1.wb')) return;
   try { sessionStorage.setItem('rev1.wb', '1'); } catch(e){}

@@ -86,7 +86,10 @@ W.schedTeachers = sub => { const S = window.SCHED, k = W.assigned(sub); if (!k) 
 W.ownerOK = r => { const S = window.SCHED, t = W.assigned(r.sub); if (!t || !r.teach) return true; const o = S.owner[r.teach], sc = W.sect(), ok = [t].concat((S.more[sc] || {})[r.sub] || [], (S.allow[sc] || {})[r.sub] || []); return !o || ok.includes(o); };
 W.sectNote = (sub, n) => { const S = window.SCHED, ts = W.schedTeachers(sub); if (!ts.length) { return S && S.vac && (S.vac[W.sect()] || []).includes(sub) ? `<div class="notice">شعبتك <b dir="ltr">${W.esc(W.sect())}</b> — لا يوجد معلّم مُعيَّن لهذه المادة في الجدول الحالي. المعروض هنا ملفات سابقة.</div>` : ''; } return `<div class="notice">شعبتك <b dir="ltr">${W.esc(W.sect())}</b> — ${ts.length > 1 ? 'معلّما المادة' : 'معلّم المادة'}: <b>${ts.map(t => W.esc(t.ar)).join(' و')}</b>${n ? '' : '. ستظهر هنا ملفاته لهذه الشعبة عند إضافتها.'}</div>`; };
 W.resFor = (sel, sub) => (window.RES||[]).filter(r => (!sub || r.sub === sub) && W.matchAud(r.aud, sel) && !r.dup && W.ownerOK(r));
-W.banksFor = (sel, sub) => ((window.BANKS||{})[sub] || []).filter(b => W.matchAud(b.aud, sel));
+// a structure-review station / bank built from ONE teacher's files carries `own` (teacher key of data/schedule.js): a student whose section is known
+// sees it only if that teacher teaches the subject in his section (20 Nov 2026: Mr Al-Hanawi's Islamic stations had reached Mr Osama's grade 10)
+W.ownKeyOK = (sub, k) => { const S = window.SCHED, t = W.assigned(sub); if (!t || !k) return true; const sc = W.sect(); return [t].concat((S.more[sc] || {})[sub] || [], (S.allow[sc] || {})[sub] || []).includes(k); };
+W.banksFor = (sel, sub) => ((window.BANKS||{})[sub] || []).filter(b => W.matchAud(b.aud, sel) && W.ownKeyOK(sub, b.own));
 /* auto-graded types only: open answers (written, short) are never graded as final by the machine */
 W.isAuto = it => it.type !== 'written' && it.type !== 'short';
 /* graded with a hidden answer until the end (timed tests): not the instant-feedback activities */
@@ -112,7 +115,7 @@ W.curriculum = function(sel, sub){
   const U = (u, t) => { if (!units.has(u)) units.set(u, {u, t, lessons: []}); return units.get(u); };
   W.LESSON = W.LESSON || {};
   if (sub !== 'english' && window.LMETA && window.LMETA[sub]){
-    (window.LMETA?.[sub]||[]).filter(l => W.matchAud(l.aud, sel)).forEach(l => {
+    (window.LMETA?.[sub]||[]).filter(l => W.matchAud(l.aud, sel) && W.ownKeyOK(sub, l.own)).forEach(l => {
       const un = U(l.unit, l.ut || 'الوحدة 1 — التعابير والمعادلات التربيعية');
       const bs = banks.filter(b => b.lesson === l.id);
       const L = {id:l.id, sub, unit:l.unit, n:l.n, t:l.t, kind: l.src ? 'src' : (sub === 'math' ? 'math' : 'sci'), banks:bs, links:l.links, kw:l.kw, rids:l.rids, intro:l.intro, hub:l.hub, emoji:l.emoji, guide:(window.GUIDES||{})[l.id], pending:l.pending, adv:l.adv, scope:l.scope};
@@ -132,7 +135,8 @@ W.curriculum = function(sel, sub){
       else if (b0.skill === 'reading' && u) { t = 'Reading comprehension'; kind = 'reading'; }
       else { t = b0.title; kind = 'exam'; if (b0.skill === 'grammar') t = 'Grammar quiz'; if (b0.skill === 'vocabulary') t = 'Vocabulary quiz'; }
       const id = `e-${ak}-${u}-${kind}-${slug(t)}${kind==='exam'?'-'+slug(b0.id):''}`;
-      const L = {id, sub, unit:u, t, kind, banks:g.banks, guide:(window.GUIDES||{})[id] || (kind==='grammar' ? (window.GUIDES_EN||{})[slug(b0.topic||b0.title)] : null), unitNo:u, scope:g.banks.every(b => b.scope === 'eot') ? 'eot' : undefined};
+      const refs = new Map(); g.banks.forEach(b => (b.src && b.src.rids || []).forEach(r => { if (!refs.has(r) || (b.src.pg || 1) < refs.get(r)) refs.set(r, b.src.pg || 0); }));   // the teacher's file(s) this station is built from, at the page it starts on
+      const L = {id, sub, unit:u, t, kind, banks:g.banks, srcRefs: refs.size ? [...refs].map(([rid, pg]) => ({rid, pg})) : undefined, guide:(window.GUIDES||{})[id] || (kind==='grammar' ? (window.GUIDES_EN||{})[slug(b0.topic||b0.title)] : null), unitNo:u, scope:g.banks.every(b => b.scope === 'eot') ? 'eot' : undefined};
       un.lessons.push(L); W.LESSON[id] = L;
     });
     // vocabulary glossaries for this audience attach to the vocab lesson of their unit
@@ -148,6 +152,7 @@ W.curriculum = function(sel, sub){
 /* teacher files that belong with a lesson (slides, interactive html, videos, worksheets): matched by the words the lesson lists */
 W.related = function(L, sel){
   if (L.rids) return L.rids.map(W.resById).filter(Boolean);
+  if (L.srcRefs) return L.srcRefs.map(x => { const r = W.resById(x.rid); return r && W.ownerOK(r) ? Object.assign(Object.create(r), {_pg: x.pg}) : null; }).filter(Boolean);   // _pg: open the file at the page the station comes from
   if (!L.kw || !L.kw.length) return [];
   const nk = L.kw.map(k => W.norm(k).trim());
   return W.resFor(sel, L.sub).filter(r => r.tp !== 'answer_key' && nk.some(k => W.norm(r.t.replace(/_/g,' ')).includes(k)));
@@ -315,11 +320,21 @@ W.checkAnswer = function(item, input){
 
 /* ---------- rich text: $…$ -> KaTeX ---------- */
 W.tex = (m, display=false) => { try { return window.katex.renderToString(m, {throwOnError:false, displayMode:display, strict:false}); } catch(e){ return W.esc(m); } };
-const LATIN_RUN = /([A-Za-z][A-Za-z0-9'’\-]*(?:[ ]+[A-Za-z0-9][A-Za-z0-9'’\-\/]*)*(?:[ ]*[?.!,:;]+(?![A-Za-z]))?)/g;
+// subscript / superscript digits and charges belong to the formula («C₆H₁₂O₆», «Li₂O», «Ca²⁺»): without them the run broke at «₂» and the formula showed backwards in Arabic text (20 Nov 2026)
+const LATIN_RUN = /([A-Za-z][A-Za-z0-9'’\-₀-₉ₙ⁰¹²³⁴-⁹⁺⁻]*(?:[ ]+[A-Za-z0-9][A-Za-z0-9'’\-\/₀-₉ₙ⁰¹²³⁴-⁹⁺⁻]*)*(?:[ ]*[?.!,:;]+(?![A-Za-z]))?)/g;
+// colour / underline markup {{u:…}}: its letters are Latin, so it is swapped for private-use marks BEFORE the Latin runs are wrapped,
+// otherwise the run splitter cuts the tag and the student reads the raw braces (26 Nov 2026)
+const TONES = ['r', 'b', 'br', 'pu', 'pk', 'u'];
+// «x_i», «v_f», «F_avg» typed in a physics line: shown as a real subscript (never inside $…$, never in Arabic text, never in a word like «file_name»)
+const SUBS = /(?<![A-Za-z]{2})(?<=[A-Za-zΔθλμτωαπφ])_([A-Za-z0-9]{1,7})(?![A-Za-z0-9_])/g;
 W.rich = function(s){
   if (s == null) return '';
-  const parts = String(s).replace(/\\\$/g, '\uE000').split('$');   // \$ = a literal dollar sign (currency), not a math delimiter
-  return parts.map((p,i) => i % 2 ? W.tex(p.replace(/\uE000/g, '\\$')) : p.split(LATIN_RUN).map((x,j) => j % 2 ? '<bdi dir="ltr">' + W.esc(x) + '</bdi>' : W.esc(x)).join('').replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/\uE000/g, '$$')).join('');
+  const low = [], sub = p => /[؀-ۿ]/.test(p) ? p : p.replace(SUBS, (m, t) => String.fromCharCode(0xE100 + low.push(t) - 1));
+  const parts =String(s).replace(/\{\{(r|b|br|pu|pk|u):(.+?)\}\}/g, (m, c, t) => String.fromCharCode(0xE010 + TONES.indexOf(c)) + t + '\uE002')
+    .replace(/\\\$/g, '\uE000').split('$');   // \$ = a literal dollar sign (currency), not a math delimiter
+  return parts.map((p,i) => i % 2 ? W.tex(p.replace(/\uE000/g, '\\$')) : sub(p).split(LATIN_RUN).map((x,j) => j % 2 ? '<bdi dir="ltr">' + W.esc(x) + '</bdi>' : W.esc(x)).join('').replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/\uE000/g, '$$')).join('')
+    .replace(/[\uE010-\uE015]/g, c => '<span class="tc-' + TONES[c.charCodeAt(0) - 0xE010] + '">').replace(/\uE002/g, '</span>')
+    .replace(/[\uE100-\uE4FF]/g, c => low[c.charCodeAt(0) - 0xE100] == null ? c : '<sub dir="ltr">' + low[c.charCodeAt(0) - 0xE100] + '</sub>');
 };
 W.opt = (o, sub) => (sub === 'math' && !/[؀-ۿ]|AED|\$/.test(o)) ? W.tex(o) : W.rich(o);   // an option that carries its own $…$ delimiters goes through rich()
 
